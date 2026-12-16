@@ -1,8 +1,11 @@
 # Keeps SLReferences.zip in step with the SCP: Secret Laboratory dedicated server (Steam app 996560). Every day it
-# asks Steam for the build of the public branch and compares it with SLReferences.build. On a new build it installs
+# asks Steam for the build of the chosen branch and compares it with SLReferences.build. On a new build it installs
 # the server, compares its SCPSL_Data/Managed assemblies with the zip, rebuilds the zip when they changed (those
 # assemblies plus publicized Assembly-CSharp and Mirror), and commits it with the new build number. Pages then serves
 # the new file.
+#
+# The Steam branch is, in order: the branch input of a manual run, the STEAM_BRANCH repository variable (Settings >
+# Secrets and variables > Actions > Variables), then public. Password-protected branches are not supported.
 name: Update SLReferences.zip
 
 on:
@@ -11,6 +14,10 @@ on:
       timezone: Europe/Paris
   workflow_dispatch:
     inputs:
+      branch:
+        description: Steam branch of the server to read (empty uses the STEAM_BRANCH variable, then public).
+        type: string
+        default: ''
       force:
         description: Install the server and rebuild the zip even when the Steam build did not change.
         type: boolean
@@ -27,6 +34,7 @@ concurrency:
 
 env:
   APP_ID: '996560'
+  BRANCH: ${{ inputs.branch || vars.STEAM_BRANCH || 'public' }}
   PUBLICIZER_VERSION: '0.4.3'
   # The publicizer targets net6.0: run it on the runner's newer .NET.
   DOTNET_ROLL_FORWARD: Major
@@ -65,22 +73,27 @@ jobs:
         env:
           STEAMCMD: ${{ steps.steamcmd.outputs.exe }}
         run: |
+          if ($env:BRANCH -notmatch '^[A-Za-z0-9._-]+$') {
+            Write-Output "::error::Invalid Steam branch name '$env:BRANCH'."
+            exit 1
+          }
+
           $latest = ''
           foreach ($attempt in 1..3) {
             $info = & $env:STEAMCMD +login anonymous +app_info_update 1 +app_info_print $env:APP_ID +quit | Out-String
-            $latest = [regex]::Match($info, '"branches"\s*\{\s*"public"\s*\{\s*"buildid"\s*"(\d+)"').Groups[1].Value
+            $latest = [regex]::Match($info, ('"{0}"\s*\{{\s*"buildid"\s*"(\d+)"' -f [regex]::Escape($env:BRANCH))).Groups[1].Value
             if ($latest) { break }
             Write-Warning "SteamCMD attempt $attempt returned no build for app $env:APP_ID."
             Start-Sleep -Seconds 15
           }
 
           if (-not $latest) {
-            Write-Output "::error::Could not read the public build of app $env:APP_ID from Steam."
+            Write-Output "::error::Could not read the build of branch $env:BRANCH of app $env:APP_ID from Steam."
             exit 1
           }
 
           $known = if (Test-Path SLReferences.build) { (Get-Content SLReferences.build -Raw).Trim() } else { '' }
-          "Steam build $latest, SLReferences.zip built from $(if ($known) { $known } else { 'an unknown build' })."
+          "Steam branch $env:BRANCH build $latest, SLReferences.zip built from $(if ($known) { $known } else { 'an unknown build' })."
           "latest=$latest" >> $env:GITHUB_OUTPUT
           "current=$($latest -eq $known)".ToLowerInvariant() >> $env:GITHUB_OUTPUT
           $global:LASTEXITCODE = 0
@@ -101,7 +114,7 @@ jobs:
           $marker = Join-Path $server 'SCPSL_Data/Managed/Assembly-CSharp.dll'
 
           foreach ($attempt in 1..3) {
-            & $env:STEAMCMD +force_install_dir $server +login anonymous +app_update $env:APP_ID validate +quit
+            & $env:STEAMCMD +force_install_dir $server +login anonymous +app_update $env:APP_ID -beta $env:BRANCH validate +quit
             # SteamCMD exit codes are unreliable: trust the installed assemblies instead.
             if (Test-Path -LiteralPath $marker) { break }
             Write-Warning "SteamCMD attempt $attempt left no managed assemblies."
